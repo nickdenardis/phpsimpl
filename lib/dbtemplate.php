@@ -127,12 +127,12 @@ class DbTemplate extends Form {
         if ($this->GetPrimary() == '' && count($conditions) < 1)
             return false;
 
-        // Figure out what to update on
+        // Figure out what to query on
         if (count($conditions) > 0){
-            $extra = '';
-            foreach($conditions as $key)
-                $extra .= '`' . $key . '` =\'' . $this->db_link->Prepare($this->GetValue($key)) . '\' AND ';
-            $extra = substr($extra, 0, -4);
+            $extra = $this->buildWhereConditions($conditions);
+            if ($extra === false) {
+                return false;
+            }
         }else{
             $extra = '`' . $this->primary . '` = \'' . $this->db_link->Prepare($this->GetPrimary()) . '\'';
         }
@@ -141,9 +141,18 @@ class DbTemplate extends Form {
 
         // If there is a limiting field
         if (is_array($fields) && count($fields) > 0){
-            foreach($fields as $field)
-                $select .= ($this->IsField($field))?'`' . trim($field) . '`, ':'';
-            $select = substr($select,1,-2);
+            $selected_fields = array();
+            foreach($fields as $field){
+                if (is_string($field)){
+                    $trimmed = trim($field);
+                    if ($this->IsField($trimmed)){
+                        $selected_fields[] = '`' . $trimmed . '`';
+                    }
+                }
+            }
+            if (count($selected_fields) > 0){
+                $select = implode(', ', $selected_fields);
+            }
         }
 
         // Add the rest of the query together
@@ -160,8 +169,11 @@ class DbTemplate extends Form {
             $info = $this->db_link->FetchArray($result);
 
             // Loop through all the fields and set the values
-            foreach($this->fields as $key=>$data)
-                Form::SetValue($key, $info[$key]);
+            foreach($this->fields as $key=>$data){
+                if (array_key_exists($key, $info)){
+                    Form::SetValue($key, $info[$key]);
+                }
+            }
 
             return true;
         }
@@ -195,10 +207,10 @@ class DbTemplate extends Form {
             $extra = '`' . $this->primary . '` =\'' . $this->db_link->Prepare($this->GetPrimary()) . '\'';
 
             if (is_array($force_on) && count($force_on) > 0){
-                $extra = '';
-                foreach($force_on as $key)
-                    $extra .= '`' . $key . '` =\'' . $this->db_link->Prepare($this->GetValue($key)) . '\' AND ';
-                $extra = substr($extra, 0, -4);
+                $extra = $this->buildWhereConditions($force_on);
+                if ($extra === false) {
+                    return false;
+                }
             }
 
             Debug('Save(), Updating Item: ' . get_class($this) . ', On: ' . $extra);
@@ -331,10 +343,10 @@ class DbTemplate extends Form {
 
         // Figure out what to update on
         if (count($conditions) > 0){
-            $extra = '';
-            foreach($conditions as $key)
-                $extra .= '`' . $key . '` =\'' . $this->db_link->Prepare($this->GetValue($key)) . '\' AND ';
-            $extra = substr($extra, 0, -4);
+            $extra = $this->buildWhereConditions($conditions);
+            if ($extra === false) {
+                return false;
+            }
         }else{
             $extra = '`' . $this->primary . '` = \'' . $this->db_link->Prepare($this->GetPrimary()) . '\'';
         }
@@ -364,10 +376,10 @@ class DbTemplate extends Form {
 
         // Figure out what to delete on
         if (count($conditions) > 0){
-            $extra = '';
-            foreach($conditions as $key)
-                $extra .= '`' . $key . '` =\'' . $this->db_link->Prepare($this->GetValue($key)) . '\' AND ';
-            $extra = substr($extra, 0, -4);
+            $extra = $this->buildWhereConditions($conditions);
+            if ($extra === false) {
+                return false;
+            }
         }else{
             $extra = '`' . $this->primary . '` = \'' . $this->db_link->Prepare($this->GetPrimary()) . '\'';
         }
@@ -426,7 +438,8 @@ class DbTemplate extends Form {
         	$returns = $fields;
 
         // Initiate all vars
-        $where = $search = $return = $join = '';
+        $where = $search = $join = '';
+        $return_parts = array();
 
         // Loop through all the joined classes
         foreach($this->join_class as $key=>$class){
@@ -435,10 +448,10 @@ class DbTemplate extends Form {
 
         	// Create the filters
         	foreach($values as $name=>$value){
-        		$where .= ((string)$value != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $name . ' ' . (($class->Get('type',$name) == 'string' || $class->Get('type',$name) == 'blob')?'LIKE':'=') . ' \'' . $this->db_link->Prepare($value) . '\' AND ':'';
+        		$where .= ((string)$value != '')?'`' . $class->database . '`.`' . $class->table . '`.`' . $name . '` ' . (($class->Get('type',$name) == 'string' || $class->Get('type',$name) == 'blob')?'LIKE':'=') . ' \'' . $this->db_link->Prepare($value) . '\' AND ':'';
 
         		// Create the search
-        		$search .= ($class->search != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $name . ' ' . (($class->Get('type',$name) == 'string' || $class->Get('type',$name) == 'blob')?'LIKE \'%' . $this->db_link->Prepare($class->search) . '%\'':' = \'' . $this->db_link->Prepare($class->search) . '\'') . ' OR ':'';
+        		$search .= ($class->search != '')?'`' . $class->database . '`.`' . $class->table . '`.`' . $name . '` ' . (($class->Get('type',$name) == 'string' || $class->Get('type',$name) == 'blob')?'LIKE \'%' . $this->db_link->Prepare($class->search) . '%\'':' = \'' . $this->db_link->Prepare($class->search) . '\'') . ' OR ':'';
         	}
 
             // If there are conditions on the joined class tack them on to the current class conditions
@@ -447,22 +460,7 @@ class DbTemplate extends Form {
             }
 
         	// Create the return fields
-        	if (isset($returns[$key]) && is_array($returns[$key]) && count($returns[$key]) > 0){
-        		// Require primary key returned
-        		if ($class->primary != '' && !in_array($class->primary,$returns[$key]))
-        			$return .= '`' . $class->database . '`.`' . $class->table . '`.' . $class->primary . ', ';
-
-        		// List all other fields to be returned
-        		foreach($returns[$key] as $field){
-        			if (!is_array($field))
-        				$return .= (trim($field) != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $field . ', ':'';
-        			else
-        				foreach($field as $sub_field)
-        					$return .= (trim($sub_field) != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $sub_field . ', ':'';
-        		}
-        	}else{
-        		$return .= '`' . $class->database . '`.`' . $class->table . '`.*, ';
-        	}
+        	$return_parts[] = $this->buildSelectFields($class, isset($returns[$key]) ? $returns[$key] : null);
 
         	// Create the Joins
         	if ($key > 0)
@@ -477,47 +475,67 @@ class DbTemplate extends Form {
         }
 
         // Special count case
-        if ($returns[0] == 'count')
-        	$return = 'count(*) as `count`, ';
-
-        // Guard against $order_by being a direction keyword
-        if (is_string($order_by) && in_array(strtoupper(trim($order_by)), ['ASC', 'DESC'])) {
-            $order_by = '';
-        }
+        $is_count = (isset($returns[0]) && $returns[0] === 'count');
+        $return = $is_count ? 'count(*) as `count`' : implode(', ', $return_parts);
 
         $order = '';
 
         // Get the order
-        if(is_array($order_by)){
+        if (is_array($order_by)){
+        	$order_parts = array();
         	foreach($order_by as $key=>$field) {
-        		if (is_string($field) && in_array(strtoupper(trim($field)), ['ASC', 'DESC'])) {
+        		if (!is_string($field)) {
         			continue;
         		}
-        		$order .= '`' . $this->database . '`.`' . $this->table . '`.' . $field . ((is_array($sort) && isset($sort[$key]) && $sort[$key] != '')?' ' . $sort[$key] . ', ':', ');
+        		$trimmed = trim($field);
+        		if ($trimmed === '' || in_array(strtoupper($trimmed), array('ASC', 'DESC'), true) || !$this->IsField($trimmed)) {
+        			continue;
+        		}
+        		$part = '`' . $this->database . '`.`' . $this->table . '`.`' . $trimmed . '`';
+        		if (is_array($sort) && isset($sort[$key])) {
+        			$dir = $this->sanitizeSortDirection($sort[$key]);
+        			if ($dir !== '') {
+        				$part .= ' ' . $dir;
+        			}
+        		}
+        		$order_parts[] = $part;
         	}
-        }else{
-        	$order = ($order_by != '')?'`' . $this->database . '`.`' . $this->table . '`.' . $order_by . ', ':'';
+        	$order = implode(', ', $order_parts);
+        } elseif (is_string($order_by)) {
+        	$trimmed = trim($order_by);
+        	if ($trimmed !== '' && !in_array(strtoupper($trimmed), array('ASC', 'DESC'), true) && $this->IsField($trimmed)) {
+        		$order = '`' . $this->database . '`.`' . $this->table . '`.`' . $trimmed . '`';
+        	}
         }
 
-        $order = ($order != '') ? substr($order,0,-2) : '';
-
         // Get the sort
-        if ($order != '' && !is_array($sort) && $sort != '')
-        	$order .= ' ' . $sort;
+        if ($order != '' && !is_array($sort)) {
+        	$dir = $this->sanitizeSortDirection($sort);
+        	if ($dir !== '') {
+        		$order .= ' ' . $dir;
+        	}
+        }
 
-        $query = 'SELECT ' . substr($return,0,-2) . ' FROM `' . $this->database . '`.`' . $this->table . '`';
+        $offset = max(0, (int) $offset);
+        $limit = max(0, (int) $limit);
+
+        $query = 'SELECT ' . $return . ' FROM `' . $this->database . '`.`' . $this->table . '`';
         $query .= ($join != '')?substr($join,0,-1):'';
         $query .= ($where != '' || $this->conditions != '')?' WHERE ' . (($this->conditions != '')?$where . $this->conditions:substr($where,0,-5)):'';
         $query .= ($this->group_by != '')?' GROUP BY ' . $this->group_by:'';
         $query .= ($order != '')?' ORDER BY ' . $order:'';
-        $query .= ($offset > 0 || $limit > 0)?' LIMIT ' . $offset . ', ' . $limit:'';
+        if ($limit > 0) {
+        	$query .= ' LIMIT ' . $offset . ', ' . $limit;
+        } elseif ($offset > 0) {
+        	$query .= ' LIMIT ' . $offset . ', 18446744073709551615';
+        }
 
         // Do the Query
         $result = $this->db_link->Query($query, $this->database);
         Debug('GetList(), Query: ' . $query);
 
         // Get the results
-        if ($returns[0] == 'count'){
+        if ($is_count){
         	$info = $this->db_link->FetchArray($result);
         	$this->results['count'] = $info['count'];
         }else{
@@ -548,6 +566,40 @@ class DbTemplate extends Form {
      */
     public function Search($keywords, $search_fields, $return_fields){
         $returns = array();
+        $this->results = array();
+
+        // Validate search fields against schema
+        $valid_search_fields = array();
+        $raw_search_fields = is_array($search_fields) ? $search_fields : array($search_fields);
+        foreach ($raw_search_fields as $field) {
+            if (is_string($field)) {
+                $trimmed = trim($field);
+                if ($trimmed !== '' && $this->IsField($trimmed) && !in_array($trimmed, $valid_search_fields, true)) {
+                    $valid_search_fields[] = $trimmed;
+                }
+            }
+        }
+
+        if (count($valid_search_fields) === 0) {
+            return 0;
+        }
+
+        // Split up the terms
+        $terms = search_split_terms($keywords);
+        $terms_rx = search_rx_escape_terms($terms);
+
+        // Create list of statements using connection-charset-aware escaping
+        $parts = array();
+        foreach($terms as $term){
+            $term_db = $this->db_link->Prepare('[[:<:]]' . search_escape_rlike($term) . '[[:>:]]');
+            foreach($valid_search_fields as $field){
+                $parts[] = '`' . $this->database . '`.`' . $this->table . '`.`' . $field . '` RLIKE \'' . $term_db . '\'';
+            }
+        }
+
+        if (count($parts) === 0) {
+            return 0;
+        }
 
         // Push $this into the array
         array_unshift($this->join_class, $this);
@@ -560,64 +612,26 @@ class DbTemplate extends Form {
         else
             $returns = $return_fields;
 
-        // Split up the terms
-        $terms = search_split_terms($keywords);
-        $terms_db = search_db_escape_terms($terms);
-        $terms_rx = search_rx_escape_terms($terms);
-
-        // Create list of statements
-        $parts = array();
-        foreach($terms_db as $term_db){
-            if (is_array($search_fields))
-                foreach($search_fields as $field)
-                    $parts[] = '`' . $this->database . '`.`' . $this->table . '`.' . $field . ' RLIKE \'' . $term_db . '\'';
-            else
-                $parts[] = '`' . $this->database . '`.`' . $this->table . '`.' . $search_fields . ' RLIKE \'' . $term_db . '\'';
-        }
-
         $parts = '(' . implode(' OR ', $parts) . ')';
 
         if ($this->conditions != '')
             $parts .= ' AND ' . $this->conditions;
 
         // Initiate vars
-        $return = $join = '';
+        $join = '';
+        $return_parts = array();
 
         // Loop through all the joined classes
         foreach($this->join_class as $key=>$class){
             // Create the return fields
-            if (isset($returns[$key]) && is_array($returns[$key]) && count($returns[$key]) > 0){
-                // Require primary key returned
-                if ($class->primary != '' && !in_array($class->primary,$returns[$key]))
-                    $return .= '`' . $class->database . '`.`' . $class->table . '`.' . $class->primary . ', ';
-
-                // List all other fields to be returned
-                foreach($returns[$key] as $field){
-                    if (!is_array($field))
-                        $return .= (trim($field) != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $field . ', ':'';
-                    else
-                        foreach($field as $sub_field)
-                            $return .= (trim($sub_field) != '')?'`' . $class->database . '`.`' . $class->table . '`.' . $sub_field . ', ':'';
-                }
-            }else{
-                // Local class return values
-                if (isset($returns[$key]) && is_array($returns[$key])){
-                    $fields = array();
-                    foreach($returns[$key] as $field)
-                        $fields[] = '`' . $this->database . '`.`' . $this->table . '`.' . $field;
-                    $return .= implode(', ', $fields);
-                }else{
-                    $return .= '`' . $class->database . '`.`' . $class->table . '`.*, ';
-                }
-            }
-
+            $return_parts[] = $this->buildSelectFields($class, isset($returns[$key]) ? $returns[$key] : null);
 
             // Create the Joins
             if ($key > 0)
                 $join .= ' ' . $this->join_type[$key] . ' JOIN `' . $this->join_class[$key]->database . '`.`' . $this->join_class[$key]->table . '` ON (`' . $this->join_class[$key]->database . '`.`' . $this->join_class[$key]->table . '`.' . $this->join_on[$key][0] . ' = `' . $this->database . '`.`' . $this->table . '`.' . $this->join_on[$key][1] . ') ';
         }
 
-        $query = 'SELECT ' . substr($return,0,-2) . ' FROM `' . $this->database . '`.`' . $this->table . '`' . $join . ' WHERE ' . $parts;
+        $query = 'SELECT ' . implode(', ', $return_parts) . ' FROM `' . $this->database . '`.`' . $this->table . '`' . $join . ' WHERE ' . $parts;
         $query .= ($this->group_by != '')?' GROUP BY ' . $this->group_by:'';
         $result = $this->db_link->Query($query, $this->database);
 
@@ -625,13 +639,8 @@ class DbTemplate extends Form {
         while($info = $this->db_link->FetchArray($result)){
             $info['score'] = 0;
             foreach($terms_rx as $term_rx){
-                if (is_array($search_fields)){
-                    foreach($search_fields as $field){
-                        $subject = isset($info[$field]) ? (string)$info[$field] : '';
-                        $info['score'] += preg_match_all("/$term_rx/i", $subject, $null);
-                    }
-                }else{
-                    $subject = isset($info[$search_fields]) ? (string)$info[$search_fields] : '';
+                foreach($valid_search_fields as $field){
+                    $subject = isset($info[$field]) ? (string)$info[$field] : '';
                     $info['score'] += preg_match_all("/$term_rx/i", $subject, $null);
                 }
             }
@@ -702,14 +711,45 @@ class DbTemplate extends Form {
     /**
      * Set the group by
      *
-     * @param string $group_by (ex. "display_order")
+     * @param string|array $group_by (ex. "display_order" or array("category_id", "status"))
      * @return bool
      */
     public function SetGroupBy($group_by){
-        // Set the group
-        $this->group_by = $group_by;
+        if ($group_by === null || $group_by === '' || (is_array($group_by) && count($group_by) === 0)) {
+            $this->group_by = '';
+            Debug('SetGroupBy(), Group By on ' . get_class($this) . ' Cleared');
+            return true;
+        }
 
-        Debug('SetGroupBy(), Group By on ' . get_class($this) . ' Set to: ' . $group_by);
+        $columns = is_array($group_by) ? $group_by : (is_string($group_by) ? explode(',', $group_by) : array());
+        $valid_columns = array();
+        $prefix = '';
+        if ($this->database != '' && $this->table != '') {
+            $prefix = '`' . $this->database . '`.`' . $this->table . '`.';
+        } elseif ($this->table != '') {
+            $prefix = '`' . $this->table . '`.';
+        }
+
+        foreach ($columns as $col) {
+            if (is_string($col)) {
+                $trimmed = trim($col);
+                if ($trimmed !== '' && $this->IsField($trimmed)) {
+                    $quoted = $prefix . '`' . $trimmed . '`';
+                    if (!in_array($quoted, $valid_columns, true)) {
+                        $valid_columns[] = $quoted;
+                    }
+                }
+            }
+        }
+
+        if (count($valid_columns) === 0) {
+            $this->group_by = '';
+            return false;
+        }
+
+        $this->group_by = implode(', ', $valid_columns);
+
+        Debug('SetGroupBy(), Group By on ' . get_class($this) . ' Set to: ' . $this->group_by);
 
         return true;
     }
@@ -1231,6 +1271,95 @@ class DbTemplate extends Form {
         }
 
         return true;
+    }
+
+    /**
+     * Build a safe WHERE clause from a list of column names using current field values.
+     *
+     * @param array $conditions
+     * @return string|false
+     */
+    private function buildWhereConditions($conditions){
+        $parts = array();
+        foreach ($conditions as $key) {
+            if (is_string($key)) {
+                $trimmed = trim($key);
+                if ($trimmed !== '' && $this->IsField($trimmed)) {
+                    $parts[] = '`' . $trimmed . '` = \'' . $this->db_link->Prepare($this->GetValue($trimmed)) . '\'';
+                }
+            }
+        }
+
+        if (count($parts) === 0) {
+            return false;
+        }
+
+        return implode(' AND ', $parts);
+    }
+
+    /**
+     * Build a validated, backtick-quoted SELECT field list for a table class.
+     *
+     * @param DbTemplate $class
+     * @param mixed $requested
+     * @return string
+     */
+    private function buildSelectFields($class, $requested){
+        $prefix = '`' . $class->database . '`.`' . $class->table . '`';
+
+        if (!is_array($requested) || count($requested) === 0) {
+            return $prefix . '.*';
+        }
+
+        $valid_fields = array();
+        foreach ($requested as $field) {
+            if (is_array($field)) {
+                foreach ($field as $sub_field) {
+                    if (is_string($sub_field)) {
+                        $trimmed = trim($sub_field);
+                        if ($trimmed !== '' && $class->IsField($trimmed) && !in_array($trimmed, $valid_fields, true)) {
+                            $valid_fields[] = $trimmed;
+                        }
+                    }
+                }
+            } elseif (is_string($field)) {
+                $trimmed = trim($field);
+                if ($trimmed !== '' && $class->IsField($trimmed) && !in_array($trimmed, $valid_fields, true)) {
+                    $valid_fields[] = $trimmed;
+                }
+            }
+        }
+
+        if (count($valid_fields) === 0) {
+            return $prefix . '.*';
+        }
+
+        // Require primary key returned when one is defined
+        if ($class->primary != '' && $class->IsField($class->primary) && !in_array($class->primary, $valid_fields, true)) {
+            array_unshift($valid_fields, $class->primary);
+        }
+
+        $quoted = array();
+        foreach ($valid_fields as $valid_field) {
+            $quoted[] = $prefix . '.`' . $valid_field . '`';
+        }
+
+        return implode(', ', $quoted);
+    }
+
+    /**
+     * Validate and normalize an ORDER BY sort direction.
+     *
+     * @param mixed $dir
+     * @return string
+     */
+    private function sanitizeSortDirection($dir){
+        if (!is_string($dir)) {
+            return '';
+        }
+
+        $normalized = strtoupper(trim($dir));
+        return in_array($normalized, array('ASC', 'DESC'), true) ? $normalized : '';
     }
 
     /**

@@ -334,7 +334,11 @@ class DB extends Simpl {
         Debug('DbError(), ' . $errno . ' - ' . $error . ' - ' . $query);
 
         // Kill the Script
-        die('<div class="db-error"><h1>' . $errno . ' - ' . $error . '</h1><p>' . $query . '</p></div>');
+        if ((defined('DEBUG') && DEBUG == true) || (defined('DEBUG_QUERY') && DEBUG_QUERY == true)) {
+            die('<div class="db-error"><h1>' . $errno . ' - ' . $error . '</h1><p>' . $query . '</p></div>');
+        }
+
+        die('<div class="db-error"><h1>Database Error</h1></div>');
     }
 
     /**

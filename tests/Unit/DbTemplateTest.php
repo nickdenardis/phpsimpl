@@ -151,6 +151,11 @@ it('executes Search() with joined tables and non-returned search fields without 
         ];
         private int $idx = 0;
 
+        public function Prepare($value)
+        {
+            return addslashes((string) $value);
+        }
+
         public function Query($query, $database = '')
         {
             $this->queries[] = $query;
@@ -167,15 +172,30 @@ it('executes Search() with joined tables and non-returned search fields without 
         }
     };
 
+    $makeFields = function (array $names) {
+        $fields = [];
+        foreach ($names as $name) {
+            $f = new \Simpl\Field(new \Simpl\Validate());
+            $f->Set('name', $name);
+            $fields[$name] = $f;
+        }
+        return $fields;
+    };
+
+    $fieldsProp = $this->reflection->getProperty('fields');
+    $fieldsProp->setAccessible(true);
+
     $main = $this->reflection->newInstanceWithoutConstructor();
     $main->table = 'locations';
     $main->database = 'maps_db';
     $main->primary = 'id';
+    $fieldsProp->setValue($main, $makeFields(['id', 'title', 'description', 'notes', 'cat_id']));
 
     $joined = $this->reflection->newInstanceWithoutConstructor();
     $joined->table = 'categories';
     $joined->database = 'maps_db';
     $joined->primary = 'cat_id';
+    $fieldsProp->setValue($joined, $makeFields(['cat_id', 'cat_name']));
 
     $dbLinkProp = $this->reflection->getProperty('db_link');
     $dbLinkProp->setAccessible(true);
@@ -240,5 +260,252 @@ it('renders DisplayList() with unmapped int_options and options without undefine
 
     expect($errors)->toBe([]);
     expect($output)->toContain('table_locations');
+});
+
+function makeMockDbTemplate(string $database, string $table, string $primary, array $fieldNames, $fakeDb = null): DbTemplate
+{
+    $ref = new ReflectionClass(DbTemplate::class);
+    $tpl = $ref->newInstanceWithoutConstructor();
+    $tpl->database = $database;
+    $tpl->table = $table;
+    $tpl->primary = $primary;
+
+    $fields = [];
+    foreach ($fieldNames as $name) {
+        $f = new \Simpl\Field(new \Simpl\Validate());
+        $f->Set('name', $name);
+        $f->Set('display', 1);
+        $fields[$name] = $f;
+    }
+
+    $fieldsProp = $ref->getProperty('fields');
+    $fieldsProp->setAccessible(true);
+    $fieldsProp->setValue($tpl, $fields);
+
+    if ($fakeDb !== null) {
+        $dbLinkProp = $ref->getProperty('db_link');
+        $dbLinkProp->setAccessible(true);
+        $dbLinkProp->setValue($tpl, $fakeDb);
+    }
+
+    return $tpl;
+}
+
+function makeQueryCapturingDb(array $rows = [])
+{
+    return new class($rows) {
+        public array $queries = [];
+        public array $performs = [];
+        public array $prepared = [];
+        private array $rows;
+        private int $idx = 0;
+
+        public function __construct(array $rows)
+        {
+            $this->rows = $rows;
+        }
+
+        public function Prepare($value)
+        {
+            $escaped = addslashes((string) $value);
+            $this->prepared[] = $value;
+            return $escaped;
+        }
+
+        public function Query($query, $database = '')
+        {
+            $this->queries[] = $query;
+            $this->idx = 0;
+            return true;
+        }
+
+        public function Perform($table, $data, $action = 'insert', $parameters = '', $db = '')
+        {
+            $this->performs[] = [
+                'table' => $table,
+                'data' => $data,
+                'action' => $action,
+                'parameters' => $parameters,
+                'db' => $db,
+            ];
+            return true;
+        }
+
+        public function IsConnected()
+        {
+            return true;
+        }
+
+        public function NumRows($result)
+        {
+            return count($this->rows);
+        }
+
+        public function RowsAffected()
+        {
+            return 1;
+        }
+
+        public function ClearCache($type = '')
+        {
+            return true;
+        }
+
+        public function FetchArray($result)
+        {
+            if ($this->idx < count($this->rows)) {
+                return $this->rows[$this->idx++];
+            }
+            return false;
+        }
+    };
+}
+
+it('preserves GetList() special cases for default, wildcard, count, flat fields, and joined multi-array fields', function () {
+    $fakeDb = makeQueryCapturingDb([['id' => 1, 'title' => 'Alpha', 'count' => 5]]);
+    $main = makeMockDbTemplate('app_db', 'pages', 'id', ['id', 'parent_id', 'title', 'display_name'], $fakeDb);
+    $joined = makeMockDbTemplate('app_db', 'sites', 'site_id', ['site_id', 'site_name'], $fakeDb);
+
+    $main->GetList();
+    expect($fakeDb->queries[0])->toBe('SELECT `app_db`.`pages`.* FROM `app_db`.`pages`');
+
+    $main->GetList('*');
+    expect($fakeDb->queries[1])->toBe('SELECT `app_db`.`pages`.* FROM `app_db`.`pages`');
+
+    $main->GetList('');
+    expect($fakeDb->queries[2])->toBe('SELECT `app_db`.`pages`.* FROM `app_db`.`pages`');
+
+    $main->GetList(null);
+    expect($fakeDb->queries[3])->toBe('SELECT `app_db`.`pages`.* FROM `app_db`.`pages`');
+
+    $countRes = $main->GetList('count');
+    expect($fakeDb->queries[4])->toBe('SELECT count(*) as `count` FROM `app_db`.`pages`');
+    expect($countRes['count'])->toBe(5);
+
+    $main->GetList(['title']);
+    expect($fakeDb->queries[5])->toBe('SELECT `app_db`.`pages`.`id`, `app_db`.`pages`.`title` FROM `app_db`.`pages`');
+
+    $main->Join($joined, 'site_id=id', 'LEFT');
+    $main->GetList([['title'], ['site_name']]);
+    expect($fakeDb->queries[6])->toBe(
+        'SELECT `app_db`.`pages`.`id`, `app_db`.`pages`.`title`, `app_db`.`sites`.`site_id`, `app_db`.`sites`.`site_name` FROM `app_db`.`pages` LEFT JOIN `app_db`.`sites` ON (`app_db`.`sites`.site_id = `app_db`.`pages`.id)'
+    );
+});
+
+it('strips SQL injection payloads from GetList() fields, order_by, sort, offset, and limit', function () {
+    $fakeDb = makeQueryCapturingDb();
+    $main = makeMockDbTemplate('app_db', 'pages', 'id', ['id', 'parent_id', 'display_name'], $fakeDb);
+
+    // Mixed valid + injected fields, injected order_by/sort, injected offset/limit
+    $main->GetList(
+        ['display_name', 'id, (SELECT password FROM users LIMIT 1) AS x', 123, null],
+        'display_name; DROP TABLE pages--',
+        'ASC; DROP TABLE pages--',
+        '0 UNION SELECT 1',
+        '10; DROP TABLE pages--'
+    );
+
+    expect($fakeDb->queries[0])->toBe(
+        'SELECT `app_db`.`pages`.`id`, `app_db`.`pages`.`display_name` FROM `app_db`.`pages` LIMIT 0, 10'
+    );
+
+    // All invalid fields fall back cleanly to table.*
+    $main->GetList(['1; DROP TABLE pages--', 'not_a_column']);
+    expect($fakeDb->queries[1])->toBe('SELECT `app_db`.`pages`.* FROM `app_db`.`pages`');
+
+    // Array order_by and sort with valid and invalid entries
+    $main->GetList(
+        [],
+        ['parent_id', 'evil; --', 'display_name'],
+        ['asc', 'DESC; --', 'DESC; DROP TABLE pages']
+    );
+    expect($fakeDb->queries[2])->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` ORDER BY `app_db`.`pages`.`parent_id` ASC, `app_db`.`pages`.`display_name`'
+    );
+
+    // Valid scalar order_by with valid/invalid sort
+    $main->GetList([], 'display_name', 'desc');
+    expect($fakeDb->queries[3])->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` ORDER BY `app_db`.`pages`.`display_name` DESC'
+    );
+
+    $main->GetList([], 'display_name', 'DESC, (SELECT 1)');
+    expect($fakeDb->queries[4])->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` ORDER BY `app_db`.`pages`.`display_name`'
+    );
+
+    // Offset > 0 with limit 0 uses valid MySQL max limit instead of LIMIT 10, 0
+    $main->GetList([], '', '', 10, 0);
+    expect($fakeDb->queries[5])->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` LIMIT 10, 18446744073709551615'
+    );
+
+    // Negative offset/limit are clamped to 0 and omitted
+    $main->GetList([], '', '', -5, -10);
+    expect($fakeDb->queries[6])->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages`'
+    );
+});
+
+it('hardens Search() against invalid search_fields, invalid return_fields, and escapes RLIKE terms via Prepare()', function () {
+    $fakeDb = makeQueryCapturingDb();
+    $main = makeMockDbTemplate('app_db', 'pages', 'id', ['id', 'title', 'body'], $fakeDb);
+
+    // All invalid search fields: returns 0 without executing a query
+    $count = $main->Search('hello', ['1=1 OR title', 'nonexistent'], ['title']);
+    expect($count)->toBe(0);
+    expect($fakeDb->queries)->toBe([]);
+
+    // Mixed valid/invalid search_fields and all-invalid return_fields + quote in keyword
+    $main->Search("O'Reilly", ['title', 'bad_col; DROP TABLE pages--'], ['invalid_col']);
+    expect($fakeDb->queries)->toHaveCount(1);
+    expect($fakeDb->queries[0])->toBe(
+        "SELECT `app_db`.`pages`.* FROM `app_db`.`pages` WHERE (`app_db`.`pages`.`title` RLIKE '[[:<:]]O\\'Reilly[[:>:]]')"
+    );
+    expect($fakeDb->prepared)->toContain("[[:<:]]O'Reilly[[:>:]]");
+});
+
+it('validates column names in GetInfo(), Save(), UpdateValue(), Delete(), and SetGroupBy()', function () {
+    $fakeDb = makeQueryCapturingDb([['id' => 1, 'title' => 'Alpha']]);
+    $main = makeMockDbTemplate('app_db', 'pages', 'id', ['id', 'title', 'status'], $fakeDb);
+    $main->SetPrimary(1);
+    $main->SetValue('title', 'Alpha');
+    $main->SetValue('status', 'active');
+
+    // GetInfo() with all-invalid fields falls back to * instead of producing SELECT  FROM
+    expect($main->GetInfo(['not_a_col', 'id; --']))->toBeTrue();
+    expect($fakeDb->queries[0])->toBe("SELECT * FROM `pages` WHERE `id` = '1' LIMIT 1");
+
+    // GetInfo() with invalid condition column returns false without executing a query
+    $before = count($fakeDb->queries);
+    expect($main->GetInfo([], ['id` OR 1=1--']))->toBeFalse();
+    expect(count($fakeDb->queries))->toBe($before);
+
+    // Delete() with invalid condition column returns false without executing a query
+    expect($main->Delete([], ['id` OR 1=1--']))->toBeFalse();
+    expect(count($fakeDb->queries))->toBe($before);
+
+    // UpdateValue() with invalid condition column returns false without calling Perform()
+    expect($main->UpdateValue('status', 'archived', ['id` OR 1=1--']))->toBeFalse();
+    expect($fakeDb->performs)->toBe([]);
+
+    // Save() with invalid force_on column returns false without calling Perform()
+    expect($main->Save([], 'update', ['id` OR 1=1--']))->toBeFalse();
+    expect($fakeDb->performs)->toBe([]);
+
+    // SetGroupBy() rejects injected column names and accepts valid single/comma-separated/array columns
+    $groupTemplate = makeMockDbTemplate('app_db', 'pages', 'id', ['id', 'title', 'status'], $fakeDb);
+    expect($groupTemplate->SetGroupBy('status; DROP TABLE pages--'))->toBeFalse();
+    expect($groupTemplate->SetGroupBy('status, title'))->toBeTrue();
+    $groupTemplate->GetList();
+    expect(end($fakeDb->queries))->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` GROUP BY `app_db`.`pages`.`status`, `app_db`.`pages`.`title`'
+    );
+
+    expect($groupTemplate->SetGroupBy(['status', 'evil; --']))->toBeTrue();
+    $groupTemplate->GetList();
+    expect(end($fakeDb->queries))->toBe(
+        'SELECT `app_db`.`pages`.* FROM `app_db`.`pages` GROUP BY `app_db`.`pages`.`status`'
+    );
 });
 
